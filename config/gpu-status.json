@@ -1,0 +1,8 @@
+{
+  "sysfs_root": "/sys/class/drm",
+  "memory_used_file": "mem_info_vram_used",
+  "memory_total_file": "mem_info_vram_total",
+  "memory_warn_percent": 90,
+  "temperature_warn_c": 85,
+  "temperature_divisor": 1000
+}
