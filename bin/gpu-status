@@ -1,0 +1,128 @@
+#!/usr/bin/env bash
+set -euo pipefail
+
+script_dir=$(CDPATH= cd -- "$(dirname -- "$0")" && pwd)
+# shellcheck source=../lib/gpu.sh
+. "$script_dir/../lib/gpu.sh"
+
+usage() {
+  cat <<'USAGE'
+usage: gpu-status [--config PATH] [--json] [--strict]
+
+  --config PATH  read settings from PATH instead of the default
+  --json         print one JSON document instead of text rows
+  --strict       exit 1 when any card reports a threshold breach
+  -h, --help     show this help
+
+Values come from the DRM sysfs tree, so no driver tools are required.
+Exit codes: 0 ok, 1 breach with --strict, 2 usage error, 3 no cards.
+USAGE
+}
+
+config_file=$(gpu_config_path)
+json=false
+strict=false
+
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --config)
+      if [ "$#" -lt 2 ]; then
+        printf 'gpu-status: --config needs a path\n' >&2
+        exit 2
+      fi
+      config_file=$2
+      shift 2
+      ;;
+    --json)
+      json=true
+      shift
+      ;;
+    --strict)
+      strict=true
+      shift
+      ;;
+    -h|--help)
+      usage
+      exit 0
+      ;;
+    *)
+      printf 'gpu-status: unknown option %s\n' "$1" >&2
+      exit 2
+      ;;
+  esac
+done
+
+cfg() {
+  local key=$1
+  local fallback=$2
+  local value
+  value=$(gpu_config_get "$key" "$config_file" 2>/dev/null) || value=""
+  if [ -z "$value" ]; then
+    value=$fallback
+  fi
+  printf '%s\n' "$value"
+}
+
+root=$(cfg sysfs_root /sys/class/drm)
+used_name=$(cfg memory_used_file mem_info_vram_used)
+total_name=$(cfg memory_total_file mem_info_vram_total)
+mem_warn=$(cfg memory_warn_percent 90)
+temp_warn=$(cfg temperature_warn_c 85)
+temp_div=$(cfg temperature_divisor 1000)
+
+cards=$(gpu_cards "$root")
+if [ -z "$cards" ]; then
+  printf 'gpu-status: no drm cards under %s\n' "$root" >&2
+  exit 3
+fi
+
+rows=""
+items=""
+breach=0
+
+while IFS= read -r card; do
+  name=$(basename -- "$card")
+  used=$(gpu_read_uint "$card/device/$used_name" 2>/dev/null) || used=0
+  total=$(gpu_read_uint "$card/device/$total_name" 2>/dev/null) || total=0
+  percent=$(gpu_percent "$used" "$total")
+
+  temp_c=""
+  temp_file=$(gpu_temp_file "$card" 2>/dev/null) || temp_file=""
+  if [ -n "$temp_file" ]; then
+    raw_temp=$(gpu_read_uint "$temp_file") || raw_temp=0
+    temp_c=$((raw_temp / temp_div))
+  fi
+
+  state=$(gpu_classify "$percent" "$temp_c" "$mem_warn" "$temp_warn")
+  if [ "$state" = "warn" ]; then
+    breach=1
+  fi
+
+  if [ -n "$temp_c" ]; then
+    temp_label="${temp_c}C"
+    temp_json=$temp_c
+  else
+    temp_label="n/a"
+    temp_json=null
+  fi
+
+  rows="${rows}${name}  mem ${percent}%  temp ${temp_label}  ${state}
+"
+  item=$(printf '{"card":"%s","memory_percent":%s,"memory_used_bytes":%s,"memory_total_bytes":%s,"temperature_c":%s,"status":"%s"}' "$name" "$percent" "$used" "$total" "$temp_json" "$state")
+  if [ -z "$items" ]; then
+    items=$item
+  else
+    items="${items},${item}"
+  fi
+done <<<"$cards"
+
+if [ "$json" = true ]; then
+  printf '{"tool":"gpu-status","version":"%s","cards":[%s]}\n' "$gpu_status_version" "$items"
+else
+  printf '%s' "$rows"
+fi
+
+if [ "$strict" = true ] && [ "$breach" -eq 1 ]; then
+  exit 1
+fi
+exit 0
